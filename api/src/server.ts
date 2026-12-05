@@ -262,8 +262,22 @@ server.on('upgrade', (req, socket, head) => {
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
   }, () => { try { socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); } catch { /* ignore */ } socket.destroy(); });
 });
+// Пульс раз в 25 с (05.12.2026). Молчащее соединение Wi-Fi, прокси и сон ноутбука рвут «тихо»: вкладка
+// считала канал живым и не видела новых задач (например, поставленных ботом) до F5. {type:'ping'} держит
+// канал занятым и говорит вкладке «связь есть» — замолчал дольше 70 с, она переподключается сама.
+// ws.ping() — чтобы и сервер закрывал мёртвые соединения, не копя их до предела WS_MAX.
+const wsAlive = new WeakMap<WebSocket, boolean>();
+setInterval(() => {
+  for (const ws of wsClients) {
+    if (wsAlive.get(ws) === false) { wsClients.delete(ws); try { ws.terminate(); } catch { /* ignore */ } continue; }
+    wsAlive.set(ws, false);
+    try { ws.ping(); if (ws.readyState === WebSocket.OPEN) ws.send('{"type":"ping"}'); } catch { /* ignore */ }
+  }
+}, 25_000).unref();
 wss.on('connection', (ws: WebSocket) => {
   wsClients.add(ws);
+  wsAlive.set(ws, true);
+  ws.on('pong', () => wsAlive.set(ws, true));
   ws.send(JSON.stringify({ type: 'hello' }));
   ws.on('close', () => wsClients.delete(ws));
   ws.on('error', () => wsClients.delete(ws));

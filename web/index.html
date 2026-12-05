@@ -4156,37 +4156,63 @@ async function reload(){
 function sigFrom(taskArr){ return JSON.stringify(
   taskArr.map(t=>[t.id,t.name,t.assignee_id||'',t.due_date||'',t.due_time||'',!!t.archived,(t.co_assignees||[]).join(','),(t.tags||[]).join(',')])
 ); }
-let liveSig=null, _pollBusy=false, _ws=null, _wsTimer=null;
+let liveSig=null, _pollBusy=false, _pollAt=0, _ws=null, _wsTimer=null, _wsLast=0, _liveTimer=null;
+// ⚠️ 05.12.2026 (задача бота не появлялась на экране до F5): канал мог умереть «тихо» — Wi-Fi, прокси или сон
+//    ноутбука рвут молчащее соединение, а вкладка об этом не узнаёт и ждёт сигналов, которых уже не будет.
+//    Теперь сервер шлёт пульс {type:'ping'} раз в 25 с; канал молчит дольше LIVE_DEAD — переподключаемся сами,
+//    а после (пере)подключения и при возврате на вкладку всегда сверяемся с сервером.
+const LIVE_DEAD=70000;
+const liveOn=()=>!!token && loginEl.classList.contains('hidden');   // на экране входа не опрашиваем: 401 выкинул бы с сообщением
+function wsRetry(){ if(!_wsTimer) _wsTimer=setTimeout(()=>{ _wsTimer=null; connectLive(); }, 4000); }
 // WebSocket: сервер шлёт {type:'change'} при любой мутации → сразу подтягиваем (мгновенно, миллисекунды)
 function connectLive(){
-  try{ if(!token) return;   // без сессии канал не нужен — и сервер его не откроет
+  try{ if(!liveOn()) return;   // без сессии канал не нужен — и сервер его не откроет
+    if(_wsTimer){ clearTimeout(_wsTimer); _wsTimer=null; }
+    if(_ws && _ws.readyState<=1) return;   // уже на связи или подключаемся — второй канал не нужен
     const base=API||location.origin; const url=base.replace(/^http/,'ws')+'/ws?tk='+encodeURIComponent(token);
-    _ws=new WebSocket(url);
-    _ws.onmessage=ev=>{ let d={}; try{ d=JSON.parse(ev.data); }catch(e){} if(d.type==='change'){ _pendingChange=true; pollUpdates(); } };   // сигнал ЗАПОМИНАЕМ: если сейчас нельзя обновиться (открыта карточка, вкладка в фоне) — применим позже
-    _ws.onclose=()=>{ _ws=null; if(!_wsTimer) _wsTimer=setTimeout(()=>{ _wsTimer=null; connectLive(); }, 4000); };   // авто-переподключение
-    _ws.onerror=()=>{ try{ _ws.close(); }catch(e){} };
-  }catch(e){ if(!_wsTimer) _wsTimer=setTimeout(()=>{ _wsTimer=null; connectLive(); }, 4000); }
+    const ws=new WebSocket(url); _ws=ws; _wsLast=Date.now();
+    ws.onmessage=ev=>{ _wsLast=Date.now(); let d={}; try{ d=JSON.parse(ev.data); }catch(e){}
+      // сигнал ЗАПОМИНАЕМ: если сейчас нельзя обновиться (открыта карточка, вкладка в фоне) — применим позже.
+      // hello — канал (пере)открылся: всё, что поменялось, пока его не было, добираем сразу, а не через опрос
+      if(d.type==='change'||d.type==='hello'){ _pendingChange=true; pollUpdates(); } };
+    ws.onclose=()=>{ if(_ws!==ws) return; _ws=null; wsRetry(); };   // авто-переподключение (старый, уже заменённый канал — не в счёт)
+    ws.onerror=()=>{ try{ ws.close(); }catch(e){} };
+  }catch(e){ wsRetry(); }
 }
+// канал «жив», но молчит дольше пульса — соединение умерло без закрытия: бросаем его и открываем новый
+function wsCheck(){
+  if(!liveOn()) return;
+  if(_ws && _ws.readyState===1 && Date.now()-_wsLast>LIVE_DEAD){ const old=_ws; _ws=null; try{ old.close(); }catch(e){} }
+  if(!_ws) connectLive();
+}
+function liveTick(){ wsCheck(); pollUpdates(); }   // раз в 7 с: страховка на случай обрыва WS (и добор пропущенных сигналов)
 // Изменение НЕ теряется: если применить прямо сейчас нельзя (вкладка в фоне, открыта карточка, идёт перетаскивание),
 // флаг _pendingChange остаётся, и мы подтягиваем данные сразу, как только помеха ушла.
 // Раньше сигнал в такой момент просто выбрасывался, и правки коллег «доезжали» через 20 сек или вообще после F5.
 let _pendingChange=false;
-function liveResume(){ if(_pendingChange) pollUpdates(); }
-addEventListener('visibilitychange', ()=>{ if(!document.hidden) liveResume(); });   // вернулись на вкладку — сразу подтянуть
+// Вернулись на вкладку (из Телеграма, после сна ноутбука, сеть вернулась) — сверяемся ВСЕГДА, а не только по
+// запомненному сигналу: пока вкладка спала, сигнал мог и не дойти.
+function liveResume(){ if(document.hidden||!liveOn()) return; wsCheck(); pollUpdates(); }
+addEventListener('visibilitychange', ()=>{ if(!document.hidden) liveResume(); });
 addEventListener('focus', liveResume);
+addEventListener('online', liveResume);
+addEventListener('pageshow', e=>{ if(e.persisted) liveResume(); });
 async function pollUpdates(){
-  if(_pollBusy) return;
+  if(_pollBusy && Date.now()-_pollAt<20000) return;   // прошлый опрос завис дольше 20 с — не ждём его вечно
+  if(!liveOn()) return;
   if(document.hidden) return;                                          // вкладка в фоне — ждём возвращения (флаг сохранится)
   if(down||moved) return;                       // не мешаем перетаскиванию/рамке
   if(modal.classList.contains('show')||taskSide.classList.contains('show')) return;   // открыта карточка/модалка — не дёргаем поле под руками
-  _pollBusy=true;
-  try{ const tk=await api('/api/tasks');
+  _pollBusy=true; const at=_pollAt=Date.now();
+  // запрос с пределом: на «тихо умершем» соединении fetch висит минутами, и до F5 опрос больше не шёл
+  const ac=new AbortController(), tm=setTimeout(()=>ac.abort(), 12000);
+  try{ const tk=await api('/api/tasks', {signal:ac.signal});
     const sig=sigFrom(tk.tasks||[]);
     if(liveSig!==null && sig!==liveSig){ await reload(); }   // у кого-то что-то поменялось → подтягиваем (reload сам обновит liveSig)
     else if(liveSig===null) liveSig=sig;
     _pendingChange=false;
   }catch(e){}
-  _pollBusy=false;
+  finally{ clearTimeout(tm); if(_pollAt===at) _pollBusy=false; }
 }
 
 const scaleBtn=document.getElementById('scaleBtn');
@@ -4285,7 +4311,7 @@ async function start(){
   // через 30 секунд, а не пропадёт до следующего захода.
   setInterval(async ()=>{ const d=todayAbs(); if(d!==_todaySeen){ if(await rolloverOverdue()) _todaySeen=d; } }, 30000);
   connectLive();                    // мгновенное живое обновление по WebSocket
-  setInterval(pollUpdates, 7000);   // страховка на случай обрыва WS (и она же добирает пропущенные сигналы)
+  if(!_liveTimer) _liveTimer=setInterval(liveTick, 7000);   // страховка на случай обрыва WS (и она же добирает пропущенные сигналы); повторный вход второй таймер не заводит
 }
 
 // ЗАГРУЗКА. Есть токен — стартуем. Токена нет — пробуем восстановить сессию по резервной куке

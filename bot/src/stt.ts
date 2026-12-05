@@ -12,8 +12,13 @@ const client = (): OpenAI => (_client ||= new OpenAI({ maxRetries: 0, timeout: 6
 const STT_MODEL = process.env.AGENT_STT_MODEL || 'gpt-4o-transcribe';
 const MAX_BYTES = 20 * 1024 * 1024;   // 20 МБ: длинные записи не тянем, честно скажем об этом
 
+// ⚠️ 05.12.2026: Телеграм отдаёт голосовые как voice/file_N.oga, а OpenAI по расширению отвечает
+//    «400 Unsupported file format oga» — бот молчал на голосовые. Внутри обычный OGG/Opus, поэтому
+//    .oga и .opus отправляем как .ogg.
+export const sttName = (filename: string): string => (filename || 'voice.ogg').replace(/\.(oga|opus)$/i, '.ogg');
+
 export async function transcribeBuffer(data: Uint8Array, filename: string): Promise<string> {
-  const file = new File([data as any], filename, { type: 'application/octet-stream' });
+  const file = new File([data as any], sttName(filename), { type: 'application/octet-stream' });
   const r = await client().audio.transcriptions.create({ file: file as any, model: STT_MODEL, language: 'ru' });
   return String((r as { text?: string }).text || '').trim();
 }
@@ -30,6 +35,6 @@ export async function transcribeTelegramFile(fileId: string, botToken: string): 
   const res = await fetch(`${TG_API}/file/bot${botToken}/${path}`);
   if (!res.ok) throw new Error('не удалось скачать запись из Телеграма');
   const buf = new Uint8Array(await res.arrayBuffer());
-  const name = path.split('/').pop() || 'voice.oga';
+  const name = path.split('/').pop() || 'voice.ogg';
   return transcribeBuffer(buf, name);
 }
